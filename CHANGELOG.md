@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added opt-in Dual-WiSP decoding for deterministic three-token SIDs through
+  `--dual-wisp-top-k`, with a separate output cap and beam search width.
 - Added the [FlashRec preprint](docs/papers/paper.pdf), *FlashRec: Serving
   Generative Recommendation with Catalog-Constrained Wide-Beam Search*, with
   links and citation information in both READMEs.

@@ -267,8 +267,12 @@ class FlashRecConfig:
     )
     # Full-heap collection can stall HTTP ingress and decode for hundreds of ms.
     idle_gc_full: bool = True
+    # Positive K opts in for deterministic three-token SID requests.
+    dual_wisp_top_k: int = 0
 
     def __post_init__(self) -> None:
+        if self.dual_wisp_top_k < 0:
+            raise ValueError("dual_wisp_top_k must be non-negative")
         self.apply_sid_spec()
         unit = str(self.admission_unit or "row").lower()
         if unit not in ("row", "request"):

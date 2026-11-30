@@ -68,6 +68,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt", default=None)
     p.add_argument("--messages-json", default=None)
     p.add_argument("--beam-width", "--n", dest="beam_width", type=int, default=50)
+    p.add_argument(
+        "--dual-wisp-top-k",
+        type=int,
+        default=0,
+        metavar="K",
+        help="Enable Dual-WiSP and cap results at K for deterministic three-token "
+        "SID requests. The beam width still controls search (0 disables).",
+    )
     p.add_argument("--max-tokens", type=int, default=5)
     p.add_argument("--quantization", default="fp8")
     p.add_argument("--kv-cache-dtype", default="fp8_e4m3")
@@ -297,6 +305,7 @@ def config_from_args(args: argparse.Namespace) -> FlashRecConfig:
         length_penalty=args.length_penalty,
         beam_width=args.beam_width,
         max_tokens=args.max_tokens,
+        dual_wisp_top_k=args.dual_wisp_top_k,
         enable_radix=not args.disable_radix,
         enable_warmup=not args.disable_warmup,
         enable_cuda_graph=not args.disable_cuda_graph,
@@ -367,6 +376,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     if not args.model_path:
         parser.error("--model-path is required unless --catalog is set")
+    if args.dual_wisp_top_k < 0:
+        parser.error("--dual-wisp-top-k must be non-negative")
     logging.basicConfig(
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

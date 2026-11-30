@@ -58,6 +58,7 @@ error.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--beam-width` (alias `--n`) | `50` | Default beam width; per-request `n` overrides it. Also sets the fused-expand graph capture width — a single instance performs best serving one dominant beam width. |
+| `--dual-wisp-top-k K` | `0` | Enable Dual-WiSP and return up to `min(n, K)` results for deterministic three-token SID requests. `0` keeps standard decoding and result counts. |
 | `--full-codebook-scoring` (alias `--disable-sparse-lm-head`) | on | FR-full normalizes over the current SID level's codebook and then masks illegal trie edges. |
 | `--legal-set-scoring` (alias `--enable-sparse-lm-head`) | off | FR-legal renormalizes over each prefix's legal trie children. That can change the ranking across prefixes. |
 | `--disable-unary-finish` | off | Disable the shortcut that appends a uniquely determined catalog suffix without model calls in deterministic trie search. Unary finish is independent of the scoring mode. |
@@ -70,6 +71,19 @@ For an FR-legal run, pass `--disable-level-graph` to bypass the per-level graph'
 full-codebook scorer. The legal-set scorer applies to supported trie levels.
 Levels that exceed the available scorer's fan-out limit use full-codebook
 scoring.
+
+For a three-token catalog, start the server with
+`flashrec --serve --model-path MODEL --sid-vocab-file CATALOG --beam-width 500 --dual-wisp-top-k 32`.
+Set `n` to 500 in HTTP requests to use that search width. Dual-WiSP drafts a
+narrow frontier using the serving model and requires no training or additional
+checkpoint. The pruning certificate assumes fixed scores. CUDA can produce
+different scores when decode batch shapes change.
+
+The fast path requires serial CUDA decode. With FR-legal, use
+`--disable-level-graph` so the native and speculative paths use the same
+scoring rule at each depth. Pipeline decode, trie budgets, leaf flushing, and
+incompatible requests use standard beam search. The output cap still applies
+to deterministic three-token SID requests on fallback.
 
 ## Memory & backends
 

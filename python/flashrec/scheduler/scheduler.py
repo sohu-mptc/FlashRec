@@ -40,6 +40,7 @@ from flashrec.scheduler.batching import (
     can_admit_kv,
     group_by_beam_depth,
 )
+from flashrec.scheduler.dual_wisp import DualWiSPDecoder
 from flashrec.scheduler.kv_remap import remap_by_parents
 from flashrec.scheduler.loop import InflightLoop
 from flashrec.scheduler.pipeline import DecodePipeline
@@ -216,6 +217,17 @@ class FlashRecEngine:
                 else "disabled (full-codebook scoring)"
             ),
         )
+        self._dual_wisp = None
+        if config.dual_wisp_top_k:
+            if self._can_use_dual_wisp():
+                self._dual_wisp = DualWiSPDecoder(self)
+                logger.info("Dual-WiSP enabled: top_k=%d", config.dual_wisp_top_k)
+            else:
+                logger.warning(
+                    "Dual-WiSP needs a three-token trie and serial CUDA decode "
+                    "with per-codebook LM heads. Using standard beam search "
+                    "for this configuration."
+                )
         if config.enable_warmup:
             n_warm = warmup_shared_prefix(self)
             if n_warm:
@@ -240,6 +252,18 @@ class FlashRecEngine:
         if self.runner.graph is not None:
             self.pipeline.ensure_streams()
             self._capture_level_graphs()
+            if self._dual_wisp is not None and any(
+                level in (1, 2) and self._want_sparse(level)
+                for _, level in self.runner.graph.graphs_level
+            ):
+                # Level graphs use full-codebook scoring at the depths where
+                # the serial fallback can use legal-set scoring.
+                self._dual_wisp = None
+                logger.warning(
+                    "Using standard beam search with captured level graphs and "
+                    "legal-set scoring at the same depth. For Dual-WiSP with "
+                    "legal-set scoring, pass --disable-level-graph."
+                )
         self.log_serving_path()
 
     def log_serving_path(self) -> None:
@@ -791,6 +815,34 @@ class FlashRecEngine:
             return depth
         return requested
 
+    def _is_three_token_catalog(self) -> bool:
+        path = self.valid_path
+        return path.active and path.mode == "trie" and path.max_depth == 3
+
+    def _can_use_dual_wisp(self) -> bool:
+        return (
+            self.device.type == "cuda"
+            and self._is_three_token_catalog()
+            and self.runner._per_codebook
+            and self.runner.lm_head.num_levels == 3
+            and not self.config.enable_pipeline
+            and not self.config.trie_flush_leaves
+            and not self.config.enable_trie_budget
+            and not self.config.trie_budget_n_max
+        )
+
+    def _result_limit(self, req: BeamRequest) -> int:
+        k = self.config.dual_wisp_top_k
+        if (
+            k
+            and self._is_three_token_catalog()
+            and req.ignore_eos
+            and req.temperature == 0.0
+            and self.generation_token_limit(req.max_new_tokens) == 3
+        ):
+            return min(k, req.beam_width)
+        return req.beam_width
+
     def tokenize_chat(
         self,
         messages: List[Dict[str, Any]],
@@ -1196,7 +1248,7 @@ class FlashRecEngine:
                 finish_reason=req.finish_reason,
             )
         completed.sort(key=lambda s: float(s.beam_score or 0.0), reverse=True)
-        return completed[: req.beam_width]
+        return completed[: self._result_limit(req)]
 
     def _snapshot_finalize_dense(self, req: BeamRequest) -> Optional[dict]:
         """Array fast path for the common GenRec finalize: no per-request
@@ -1227,7 +1279,7 @@ class FlashRecEngine:
         else:
             lp = np.zeros(n, dtype=np.float64)
         scores = lp / (float(cur_len) ** float(req.length_penalty))
-        k = min(int(req.beam_width), n)
+        k = min(self._result_limit(req), n)
         order = np.argsort(-scores, kind="stable")[:k]
         ids = ids[order]
         if self.boundary_ids is not None:
@@ -1649,32 +1701,9 @@ class FlashRecEngine:
             live = int(req.live_width)
             h = hidden[offset : offset + live]
             offset += live
-            nodes = req.beam_list.node_ids
-            scored = None
-            if self._fused_sparse_score:
-                w = self.runner.lm_head.restricted_weight
-                base = self.runner.lm_head.token_base
-                if w is not None and base is not None:
-                    scored = self.valid_path.score_neighbors(
-                        h, w, nodes, base, depth=level
-                    )
-            if scored is not None:
-                # Rows already come back sorted descending with the dead
-                # tail at -inf, so beam_candidates is a narrow(), not a
-                # topk, and nothing here reads a device tensor.
-                topk = min(int(req.beam_candidates), int(scored.logprobs.shape[1]))
-                vals = scored.logprobs[:, :topk]
-                tokens = scored.tokens[:, :topk]
-            else:
-                toks, _child, mask = self.valid_path.gather_neighbors(nodes)
-                lp = self.runner.lm_head.compute_sparse(h, toks, mask)
-                topk = min(req.beam_candidates, int(toks.shape[1]))
-                if int(toks.shape[1]) > topk:
-                    vals, idx = torch.topk(lp, topk, dim=1, largest=True, sorted=True)
-                    tokens = toks.gather(1, idx)
-                else:
-                    vals, idx = torch.sort(lp, dim=1, descending=True)
-                    tokens = toks.gather(1, idx)
+            vals, tokens = self._sparse_candidates(
+                h, req.beam_list.node_ids, level, req.beam_candidates
+            )
             limit = self.generation_token_limit(req.max_new_tokens)
             remain = limit - int(req.beam_list.generated_len())
             select_k = target_select_k(
@@ -1708,6 +1737,32 @@ class FlashRecEngine:
             else:
                 self._remap_req(req, parents)
         return True
+
+    def _sparse_candidates(
+        self,
+        hidden: torch.Tensor,
+        nodes: torch.Tensor,
+        level: int,
+        width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return sorted log probabilities and IDs from the native sparse head."""
+        head = self.runner.lm_head
+        if self._fused_sparse_score:
+            weight, base = head.restricted_weight, head.token_base
+            if weight is not None and base is not None:
+                scored = self.valid_path.score_neighbors(
+                    hidden, weight, nodes, base, depth=level
+                )
+                if scored is not None:
+                    # The fused scorer returns rows in descending order.
+                    return scored.logprobs[:, :width], scored.tokens[:, :width]
+        tokens, _, mask = self.valid_path.gather_neighbors(nodes)
+        logprobs = head.compute_sparse(hidden, tokens, mask)
+        if tokens.size(1) > width:
+            values, indices = logprobs.topk(width, dim=1)
+        else:
+            values, indices = logprobs.sort(dim=1, descending=True)
+        return values, tokens.gather(1, indices)
 
     def _tbb_expand_group(
         self, reqs: List[BeamRequest], hidden: torch.Tensor, level: int
@@ -2039,6 +2094,10 @@ class FlashRecEngine:
         live = self._unary_finish_live(reqs)
         if not live:
             return
+        if self._dual_wisp is not None and self._dual_wisp.try_decode(live):
+            live = [req for req in live if not req.finished]
+            if not live:
+                return
         ordered, groups = self._ordered_live(live)
         with trace_range(
             f"flashrec.decode_step reqs={len(ordered)} groups={len(groups)}"

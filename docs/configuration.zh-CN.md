@@ -55,6 +55,7 @@ flashrec --catalog /path/to/benchmark_data
 | 参数 | 默认 | 说明 |
 |------|------|------|
 | `--beam-width`（别名 `--n`） | `50` | 默认 beam 宽度；请求体 `n` 可覆盖。也决定 fused-expand 的 graph 捕获宽度——单实例服务一种主力 beam 宽度性能最优。 |
+| `--dual-wisp-top-k K` | `0` | 启用 Dual-WiSP。确定性三 token SID 请求最多返回 `min(n, K)` 条结果。设为 `0` 时使用标准解码与结果数量。 |
 | `--full-codebook-scoring`（别名 `--disable-sparse-lm-head`） | 开 | 全码本评分（FR-full）在当前 SID 层的整个码本上归一化，再屏蔽 trie 中的非法边。 |
 | `--legal-set-scoring`（别名 `--enable-sparse-lm-head`） | 关 | 合法集合评分（FR-legal）在每个前缀的合法子节点上归一化，可能改变不同前缀之间的排序。 |
 | `--disable-unary-finish` | 关 | 在确定性 trie 搜索中，关闭免模型调用的唯一后缀补全（unary finish）。此开关独立于评分模式。 |
@@ -66,6 +67,17 @@ flashrec --catalog /path/to/benchmark_data
 运行 FR-legal 时，使用 `--disable-level-graph` 跳过逐层 graph 内的全码本评分。
 合法集合评分适用于评分器支持的 trie 层。层的最大出度超出评分器上限时，
 回退到全码本评分。
+
+三 token 目录可用
+`flashrec --serve --model-path MODEL --sid-vocab-file CATALOG --beam-width 500 --dual-wisp-top-k 32`
+启动服务。HTTP 请求中设 `n=500`，搜索束宽为 500，最多返回 32 条结果。
+Dual-WiSP 使用服务模型先扩展窄束，无需训练或额外的模型权重。剪枝证书以固定分数
+为前提，CUDA 解码批大小变化时，分数可能出现浮点差异。
+
+加速路径要求串行 CUDA 解码。使用 FR-legal 时加上 `--disable-level-graph`，
+使标准路径与推测路径在每层采用相同的评分规则。启用流水线、trie 宽度预算或叶节点
+直接补全时，以及请求不满足启用条件时，使用标准 beam search。确定性三 token SID
+请求在回退时仍按配置限制结果数量。
 
 ## 显存与后端
 
